@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import platform
 import sys
+from tempfile import TemporaryDirectory
 from time import perf_counter, perf_counter_ns
 from zoneinfo import ZoneInfo
 
@@ -23,11 +24,13 @@ MLP_DIR = METHODS_DIR / "mlp + pca" / "output" / MLP_RUN
 MIN_LENGTH, MAX_LENGTH = 0.1, 100.0
 
 sys.path.insert(0, str(ROOT))
+from utils.dataset import load_cache, load_split, validate_split_geometry
 from utils.prepare_data import CACHE_DIR
 from utils.responses import (
-    CHANNELS, N_COMPONENTS, assemble_sparams, decode_responses, encode_responses, response_scores, save_response_plot,
+    CHANNELS, N_COMPONENTS, assemble_sparams, decode_responses, encode_responses, fit_preprocessing,
+    plot_error_extremes, response_scores,
 )
-from utils.s2p import EXPECTED_F_HZ, PARAMETER_NAMES, read_sample
+from utils.s2p import EXPECTED_F_HZ, PARAMETER_NAMES, read_sample, validate_frequency_grid, validate_geometry
 
 
 def write_json(path, data):
@@ -103,15 +106,9 @@ class KrigingModel:
             return cls(**{name: archive[name] for name in cls.__dataclass_fields__})
 
     def predict(self, geometry):
-        geometry = np.asarray(geometry)
+        geometry = validate_geometry(geometry)
         single = geometry.ndim == 1
         geometry = np.atleast_2d(geometry)
-        if (
-            geometry.ndim != 2 or geometry.shape[1] != len(PARAMETER_NAMES)
-            or not len(geometry) or geometry.dtype.kind not in "fiu"
-            or not np.isfinite(geometry).all()
-        ):
-            raise ValueError("Expected one or more rows of 17 finite geometry values in mm")
         scaled = (geometry - self.x_mean) / self.x_std
         with np.errstate(over="raise", invalid="raise"):
             correlation = matern52(scaled / self.lengths, self.sites, self.site_norm)
@@ -164,33 +161,30 @@ def tune_lengths(fit_x, fit_z, val_x, val_z, nugget):
     return lengths, history
 
 
-def load_training_inputs(cache, reference_run):
+def load_reference(x, y, reference_run, frequency, seed):
     run_id = reference_run.name
-    with np.load(reference_run / f"splits_{run_id}.npz", allow_pickle=False) as split:
-        train_idx, test_idx = split["train"], split["test"]
-    if (
-        train_idx.shape != (5400,) or test_idx.shape != (600,)
-        or any(idx.dtype.kind not in "iu" for idx in (train_idx, test_idx))
-        or not np.array_equal(np.sort(np.concatenate((train_idx, test_idx))), np.arange(6000))
-    ):
-        raise ValueError("The 5400/600 split must be disjoint and cover all 6000 indices")
-
-    x = np.load(cache / "X.npy")
-    y = np.load(cache / "Y.npy", mmap_mode="r")
-    frequency = np.load(cache / "frequency_hz.npy")
-    metadata = json.loads((cache / "metadata.json").read_text(encoding="utf-8"))
+    train_idx, validation_idx, test_idx = load_split(reference_run / f"splits_{run_id}.npz")
+    validate_split_geometry(x, train_idx, validation_idx, test_idx)
+    if len(train_idx) < N_COMPONENTS:
+        raise ValueError(f"PCA needs at least {N_COMPONENTS} training variants")
     checkpoint = torch.load(reference_run / f"model_{run_id}.pt", map_location="cpu", weights_only=True)
     if (
-        x.shape != (6000, len(PARAMETER_NAMES)) or not np.isfinite(x).all()
-        or y.shape != (6000, len(EXPECTED_F_HZ), len(CHANNELS)) or not np.iscomplexobj(y)
-        or metadata["parameter_names"] != PARAMETER_NAMES
-        or checkpoint["parameter_names"] != PARAMETER_NAMES
+        checkpoint["parameter_names"] != PARAMETER_NAMES
         or not np.array_equal(test_idx, checkpoint["test_indices"].numpy())
-        or frequency.shape != EXPECTED_F_HZ.shape
-        or not np.allclose(frequency, EXPECTED_F_HZ, rtol=0, atol=1)
-        or not np.array_equal(frequency, checkpoint["frequency_hz"].numpy())
     ):
-        raise ValueError("Cache or split differs from the reference checkpoint")
+        raise ValueError("Split or parameter order differs from the reference checkpoint")
+    validate_frequency_grid(checkpoint["frequency_hz"].numpy(), frequency)
+    if "validation_indices" not in checkpoint:
+        # Legacy PCA included the rows now reserved for validation.
+        torch.manual_seed(seed)
+        preprocessing, targets = fit_preprocessing(x, y, train_idx)
+        print("Recomputed legacy checkpoint preprocessing on the new training subset", flush=True)
+        return train_idx, validation_idx, test_idx, preprocessing, targets, None
+    if (
+        not np.array_equal(train_idx, checkpoint["train_indices"].numpy())
+        or not np.array_equal(validation_idx, checkpoint["validation_indices"].numpy())
+    ):
+        raise ValueError("Training or validation split differs from the reference checkpoint")
     preprocessing = {key: checkpoint[key].numpy() for key in ("x_mean", "x_std", "pca_mean", "components")}
     if (
         preprocessing["components"].shape != (N_COMPONENTS, 2 * len(EXPECTED_F_HZ) * len(CHANNELS))
@@ -200,11 +194,7 @@ def load_training_inputs(cache, reference_run):
         or np.any(preprocessing["x_std"] <= 0)
     ):
         raise ValueError("Invalid geometry scaling or PCA in the reference checkpoint")
-    baseline = json.loads((reference_run / f"metrics_{run_id}.json").read_text(encoding="utf-8"))
-    if not np.array_equal(baseline["plotted_samples"], test_idx[:10]):
-        raise ValueError("Plot indices differ from the reference run")
-    print("Verified disjoint 5400/600 split, cache and PCA checkpoint", flush=True)
-    return x, y, frequency, train_idx, test_idx, preprocessing, baseline
+    return train_idx, validation_idx, test_idx, preprocessing, None, checkpoint.get("metrics")
 
 
 def project_targets(y, indices, preprocessing):
@@ -213,7 +203,7 @@ def project_targets(y, indices, preprocessing):
         block = slice(start, start + 256)
         targets[block] = encode_responses(y[indices[block]], preprocessing["pca_mean"], preprocessing["components"])
     if not np.isfinite(targets).all():
-        raise ValueError("Non-finite training PCA coefficients")
+        raise ValueError("Non-finite PCA coefficients")
     return targets
 
 
@@ -222,16 +212,10 @@ def selected_channels(s):
 
 
 def score_responses(actual, predicted):
-    def score(truth, prediction):
-        denominator = 0.0
-        if len(truth) > 1:
-            denominator = np.sum(np.abs(truth - truth.mean(axis=0))**2, dtype=np.float64)
-        return response_scores(truth, prediction, denominator)
-
     return {
-        "overall": score(actual, predicted),
+        "overall": response_scores(actual, predicted),
         "by_channel": {
-            name: score(actual[..., index], predicted[..., index])
+            name: response_scores(actual[..., index], predicted[..., index])
             for index, name in enumerate(CHANNELS)
         },
     }
@@ -246,7 +230,7 @@ def measure_latency(model, geometry):
         model.predict(geometry)
         elapsed_ms.append((perf_counter_ns() - start) / 1_000_000)
     return {
-        "device": "cpu", "warmups": 10, "repeats": 100,
+        "device": "cpu", "batch_size": 1, "includes_model_loading": False, "warmups": 10, "repeats": 100,
         "median_ms": float(np.median(elapsed_ms)), "p95_ms": float(np.percentile(elapsed_ms, 95)),
         "samples_ms": elapsed_ms,
     }
@@ -259,27 +243,28 @@ def train(args):
         )
     started = datetime.now(ZoneInfo("Asia/Krasnoyarsk"))
     run = args.output_dir / started.strftime("%Y-%m-%d_%H-%M-%S_%f")
-    run.mkdir(parents=True)
-    print(f"Run directory: {run}", flush=True)
-    x, y, frequency, train_idx, test_idx, preprocessing, baseline = load_training_inputs(args.cache, args.reference_run)
-    fit_count, val_count = args.tuning_train, args.tuning_validation
-    if fit_count + val_count > len(train_idx):
-        raise ValueError("The tuning subsets must both fit inside the 5400 training indices")
-    tuning_order = np.random.default_rng(args.seed).permutation(len(train_idx))
-    fit_pos, val_pos = tuning_order[:fit_count], tuning_order[fit_count:fit_count + val_count]
-    np.savez(
-        run / "splits.npz", train=train_idx, test=test_idx,
-        tuning_train=train_idx[fit_pos], tuning_validation=train_idx[val_pos],
-    )
-    print(f"Tuning split: {fit_count} fit, {val_count} validation, seed {args.seed}", flush=True)
-
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    x, y, frequency = load_cache(args.cache)
     start = perf_counter()
+    train_idx, validation_idx, test_idx, preprocessing, targets, baseline = load_reference(
+        x, y, args.reference_run, frequency, args.seed,
+    )
+    fit_count, val_count = args.tuning_train, args.tuning_validation
+    if fit_count > len(train_idx) or val_count > len(validation_idx):
+        raise ValueError("Tuning subsets must fit inside the training and validation sets respectively")
+    rng = np.random.default_rng(args.seed)
+    fit_pos = rng.permutation(len(train_idx))[:fit_count]
+    tuning_validation = rng.permutation(validation_idx)[:val_count]
     train_x = (x[train_idx] - preprocessing["x_mean"]) / preprocessing["x_std"]
-    targets = project_targets(y, train_idx, preprocessing)
+    val_x = (x[tuning_validation] - preprocessing["x_mean"]) / preprocessing["x_std"]
+    if targets is None:
+        targets = project_targets(y, train_idx, preprocessing)
+    val_targets = project_targets(y, tuning_validation, preprocessing)
     projection_seconds = perf_counter() - start
+    print(f"Tuning split: {fit_count} fit, {val_count} validation, seed {args.seed}", flush=True)
     tuning_start = perf_counter()
     lengths, history = tune_lengths(
-        train_x[fit_pos], targets[fit_pos], train_x[val_pos], targets[val_pos], args.nugget,
+        train_x[fit_pos], targets[fit_pos], val_x, val_targets, args.nugget,
     )
     tuning_seconds = perf_counter() - tuning_start
     hyperparameters = {
@@ -287,8 +272,6 @@ def train(args):
         "length_scales": dict(zip(PARAMETER_NAMES, lengths.tolist())),
     }
     print(json.dumps(hyperparameters, ensure_ascii=False, indent=2), flush=True)
-    write_json(run / "hyperparameters.json", hyperparameters)
-    write_json(run / "tuning_history.json", history)
 
     print(f"Fitting ordinary kriging on all {len(train_idx)} training variants", flush=True)
     fit_start = perf_counter()
@@ -298,48 +281,62 @@ def train(args):
         nugget=args.nugget, mean=mean, weights=weights,
     )
     fit_seconds = perf_counter() - fit_start
-    model.save(run / "model.npz")
+    latency = measure_latency(model, x[validation_idx[0]])
 
-    latency = measure_latency(model, x[test_idx[0]])
+    def predict_partition(indices):
+        return np.concatenate([
+            selected_channels(model.predict(x[indices[start:start + 64]])[0])
+            for start in range(0, len(indices), 64)
+        ])
+
+    validation = score_responses(y[validation_idx], predict_partition(validation_idx))
     actual = y[test_idx]
-    prediction = np.concatenate([
-        selected_channels(model.predict(x[test_idx[start:start + 64]])[0])
-        for start in range(0, len(test_idx), 64)
-    ])
+    prediction = predict_partition(test_idx)
     scores = score_responses(actual, prediction)
     timing = {
-        "device": "cpu", "platform": platform.platform(), "torch_threads": torch.get_num_threads(),
-        "geometry_and_pca_projection_seconds": projection_seconds,
+        "device": "cpu", "platform": platform.platform(), "processor": platform.processor(),
+        "torch_threads": torch.get_num_threads(),
+        "preprocessing_seconds": projection_seconds,
         "hyperparameter_tuning_seconds": tuning_seconds, "final_fit_seconds": fit_seconds,
         "training_seconds": projection_seconds + tuning_seconds + fit_seconds,
-        "single_variant_latency": {"test_index": int(test_idx[0]), **latency},
+        "single_variant_latency": {"validation_index": int(validation_idx[0]), **latency},
     }
     summary = {
         "started_at": started.isoformat(), "cache": str(args.cache.resolve()),
-        "reference_run": args.reference_run.name, "split_sizes": {"train": len(train_idx), "test": len(test_idx)},
-        "plotted_samples": baseline["plotted_samples"],
+        "reference_run": args.reference_run.name,
+        "split_sizes": {"train": len(train_idx), "validation": len(validation_idx), "test": len(test_idx)},
         "tuning": {
             "seed": args.seed, "train_size": fit_count, "validation_size": val_count,
             "evaluations": len(history), "objective": "mean squared Euclidean error in PCA coordinates",
             "best_validation_squared_error": min(row["validation_squared_error"] for row in history),
         },
+        "validation": validation,
         "kriging_and_pca": scores,
-        "mlp_and_pca": baseline["mlp_and_pca"],
-        "mlp_single_variant_latency": baseline["single_variant_latency"],
     }
-    write_json(run / "timing.json", timing)
-    write_json(run / "metrics.json", summary)
+    if baseline is not None:
+        summary["mlp_validation"] = baseline["validation"]
+        if "mlp_and_pca" in baseline:
+            summary["mlp_and_pca"] = baseline["mlp_and_pca"]
+        summary["mlp_single_variant_latency"] = baseline["single_variant_latency"]
+    with TemporaryDirectory(dir=args.output_dir, prefix=".saving-") as temporary_directory:
+        stage = Path(temporary_directory)
+        np.savez(
+            stage / "splits.npz", train=train_idx, validation=validation_idx, test=test_idx,
+            tuning_train=train_idx[fit_pos], tuning_validation=tuning_validation,
+        )
+        model.save(stage / "model.npz")
+        summary["plotted_samples"] = plot_error_extremes(frequency, actual, prediction, test_idx, stage)
+        write_json(stage / "hyperparameters.json", hyperparameters)
+        write_json(stage / "tuning_history.json", history)
+        write_json(stage / "timing.json", timing)
+        write_json(stage / "metrics.json", summary)
+        stage.replace(run)
     print(json.dumps(scores, indent=2), flush=True)
     print(
         f"Training {timing['training_seconds']:.3f} s (final fit {fit_seconds:.3f} s)"
         f" | CPU prediction median {latency['median_ms']:.4f} ms, p95 {latency['p95_ms']:.4f} ms",
         flush=True,
     )
-    for number, sample in enumerate(baseline["plotted_samples"], start=1):
-        save_response_plot(
-            frequency, actual[number - 1], prediction[number - 1], sample,
-            run / f"sparams_{number:02d}_sample_{sample}.png",
-        )
     print(f"Saved training results to {run}", flush=True)
 
 
@@ -347,8 +344,7 @@ def predict(args):
     model = KrigingModel.load(args.model)
     if args.s2p is not None:
         geometry, frequency, actual = read_sample(args.s2p)
-        if not np.allclose(frequency, model.frequency_hz, rtol=0, atol=1):
-            raise ValueError("Touchstone frequency grid differs from the training grid")
+        validate_frequency_grid(frequency, model.frequency_hz)
     else:
         geometry = np.asarray(args.geometry)
     s, coefficients = model.predict(geometry)
@@ -384,6 +380,7 @@ def main():
     geometry.add_argument("--geometry", type=float, nargs=len(PARAMETER_NAMES), help="mm in order: " + " ".join(PARAMETER_NAMES))
     geometry.add_argument("--s2p", type=Path)
     args = parser.parse_args()
+    torch.set_num_threads(min(torch.get_num_threads(), 4))
     if args.command == "train":
         if args.seed < 0 or min(args.tuning_train, args.tuning_validation) < 1:
             training.error("Expected a non-negative seed and positive tuning subset sizes")
