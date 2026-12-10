@@ -6,10 +6,11 @@ import csv
 from datetime import datetime
 import json
 from pathlib import Path
+import platform
 import random
 import sys
 from tempfile import TemporaryDirectory
-from time import perf_counter_ns
+from time import perf_counter, perf_counter_ns
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -21,17 +22,18 @@ OUTPUT = PROJECT / "output"
 ROOT = PROJECT.parents[1]
 sys.path.insert(0, str(ROOT))
 
+from utils.dataset import SPLIT_SEED, TEST_COUNT, load_cache, load_split, validate_split_geometry
 from utils.prepare_data import CACHE_DIR
 from utils.responses import (
-    N_COMPONENTS, assemble_sparams, decode_responses, encode_responses, real_features, response_scores,
-    save_response_plot,
+    N_COMPONENTS, assemble_sparams, decode_responses, encode_responses, fit_preprocessing,
+    plot_error_extremes, response_scores,
 )
-from utils.s2p import EXPECTED_F_HZ, PARAMETER_NAMES, read_s2p_geometry
+from utils.s2p import PARAMETER_NAMES, read_s2p_geometry, validate_geometry
 
 
 HIDDEN_WIDTH = 32
 DEFAULT_MODEL = OUTPUT / "legacy" / "pca_mlp_64.pt"
-SEED = 20261209
+SEED = SPLIT_SEED
 
 
 class PcaMlp(nn.Sequential):
@@ -56,6 +58,7 @@ def read_geometry(path):
 
 
 def predict_responses(model, x, checkpoint):
+    x = np.atleast_2d(validate_geometry(x))
     scaled = (x - checkpoint["x_mean"].numpy()) / checkpoint["x_std"].numpy()
     with torch.inference_mode():
         coefficients = model(torch.from_numpy(scaled.astype(np.float32))).numpy()
@@ -71,16 +74,14 @@ def predict_sparams(model, x, checkpoint):
     return s, coefficients
 
 
-def test_metrics(model, checkpoint, test_x, test_response):
+def model_scores(checkpoint, test_response, predicted_response):
     pca_mean = checkpoint["pca_mean"].numpy()
     components = checkpoint["components"].numpy()
     test_coefficients = encode_responses(test_response, pca_mean, components)
     pca_response = decode_responses(test_coefficients, pca_mean, components)
-    predicted_response, _ = predict_responses(model, test_x, checkpoint)
-    denominator = np.sum(np.abs(test_response - test_response.mean(axis=0)) ** 2, dtype=np.float64)
     return {
-        "pca_only": response_scores(test_response, pca_response, denominator),
-        "mlp_and_pca": response_scores(test_response, predicted_response, denominator),
+        "pca_only": response_scores(test_response, pca_response),
+        "mlp_and_pca": response_scores(test_response, predicted_response),
     }
 
 
@@ -94,6 +95,12 @@ def single_variant_latency(model, checkpoint, sample, repeats):
         elapsed_ms.append((perf_counter_ns() - start) / 1_000_000)
     return {
         "device": "cpu",
+        "platform": platform.platform(),
+        "processor": platform.processor(),
+        "torch_threads": torch.get_num_threads(),
+        "batch_size": 1,
+        "warmups": 10,
+        "includes_model_loading": False,
         "repeats": repeats,
         "median_ms": float(np.median(elapsed_ms)),
         "p95_ms": float(np.percentile(elapsed_ms, 95)),
@@ -109,17 +116,17 @@ def save_training_plot(history, architecture, path):
     loss, r2, mae = figure.subplots(3, 1, sharex=True)
     epochs = [row["epoch"] for row in history]
     train_mse = [row["train_mse"] for row in history]
-    test_mse = [row["test_mse"] for row in history]
+    validation_mse = [row["validation_mse"] for row in history]
     figure.suptitle("PCA + MLP · " + " → ".join(map(str, architecture)), fontsize=16, fontweight="bold")
     loss.plot(epochs, train_mse, color="#2563a5", label="Обучение")
-    loss.plot(epochs, test_mse, color="#a34913", label="Тест")
+    loss.plot(epochs, validation_mse, color="#a34913", label="Валидация")
     loss.set_yscale("log")
     loss.set_ylabel("MSE коэффициентов")
     loss.legend()
     r2.plot(epochs, [row["r2"] for row in history], color="#a34913")
-    r2.set_ylabel("R² на тесте")
+    r2.set_ylabel("R² на валидации")
     mae.plot(epochs, [row["magnitude_mae"] for row in history], color="#a34913")
-    mae.set_ylabel("MAE по модулю\nна тесте")
+    mae.set_ylabel("MAE по модулю\nна валидации")
     mae.set_xlabel("Эпоха")
     for axis in (loss, r2, mae):
         axis.grid(alpha=0.2)
@@ -127,66 +134,27 @@ def save_training_plot(history, architecture, path):
     figure.savefig(path, dpi=180)
 
 
-def train(args):
+def train(args, *, score_test=True):
     started = datetime.now(ZoneInfo("Asia/Krasnoyarsk"))
     stamp = started.strftime("%Y-%m-%d_%H-%M-%S_%f")
     args.output_dir.mkdir(parents=True, exist_ok=True)
     run_dir = args.output_dir / stamp
-    run_dir.mkdir()
     print(f"Run directory: {run_dir.resolve()}", flush=True)
     random.seed(SEED)
     np.random.seed(SEED)
     torch.manual_seed(SEED)
-    x = np.load(args.cache / "X.npy")
-    y = np.load(args.cache / "Y.npy", mmap_mode="r")
-    frequency = np.load(args.cache / "frequency_hz.npy")
-    if (
-        x.shape != (len(y), len(PARAMETER_NAMES))
-        or y.shape != (len(x), len(EXPECTED_F_HZ), 3)
-        or not np.iscomplexobj(y)
-        or frequency.shape != EXPECTED_F_HZ.shape
-        or not np.allclose(frequency, EXPECTED_F_HZ, rtol=0, atol=1)
-        or not np.isfinite(x).all()
-    ):
-        raise ValueError("Invalid case cache: expected geometry and complex S11, S21, S22")
-    if args.splits is None:
-        order = np.random.default_rng(SEED).permutation(6000)
-        train_idx, test_idx = order[:5400], order[5400:]
-    else:
-        with np.load(args.splits, allow_pickle=False) as splits:
-            train_idx = splits["train"]
-            if "validation" in splits:
-                train_idx = np.concatenate((train_idx, splits["validation"]))
-            test_idx = splits["test"]
-    if (
-        len(x) != 6000 or train_idx.shape != (5400,) or test_idx.shape != (600,)
-        or any(idx.dtype.kind not in "iu" for idx in (train_idx, test_idx))
-        or not np.array_equal(np.sort(np.concatenate((train_idx, test_idx))), np.arange(len(x)))
-    ):
-        raise ValueError("Expected a complete 5400/600 split with unique sample indices")
-
-    x_mean = x[train_idx].mean(axis=0)
-    x_std = x[train_idx].std(axis=0)
-    x_std[x_std == 0] = 1
-    x_scaled = torch.from_numpy(((x - x_mean) / x_std).astype(np.float32))
-
-    # Fit one real PCA basis for the concatenated real and imaginary responses.
-    train_features = real_features(y[train_idx])
-    pca_mean = train_features.mean(axis=0, dtype=np.float64).astype(np.float32)
-    train_features -= pca_mean
-    print("Fitting PCA on the training split", flush=True)
-    _, _, vectors = torch.pca_lowrank(
-        torch.from_numpy(train_features),
-        q=min(N_COMPONENTS + 12, len(train_idx)),
-        center=False,
-        niter=4,
-    )
-    components = vectors[:, :N_COMPONENTS].T.contiguous().numpy()
-    train_targets = torch.from_numpy(train_features @ components.T)
-    del train_features
-    test_response = y[test_idx]
-    test_targets = torch.from_numpy(encode_responses(test_response, pca_mean, components))
-    test_denominator = np.sum(np.abs(test_response - test_response.mean(axis=0)) ** 2, dtype=np.float64)
+    x, y, frequency = load_cache(args.cache)
+    train_idx, validation_idx, test_idx = load_split(args.splits)
+    validate_split_geometry(x, train_idx, validation_idx, test_idx)
+    if len(train_idx) < N_COMPONENTS:
+        raise ValueError(f"PCA needs at least {N_COMPONENTS} training variants")
+    start = perf_counter()
+    preprocessing, targets = fit_preprocessing(x, y, train_idx)
+    pca_mean, components = preprocessing["pca_mean"], preprocessing["components"]
+    x_scaled = torch.from_numpy(((x - preprocessing["x_mean"]) / preprocessing["x_std"]).astype(np.float32))
+    train_targets = torch.from_numpy(targets)
+    validation_response = y[validation_idx]
+    validation_targets = torch.from_numpy(encode_responses(validation_response, pca_mean, components))
 
     hidden = [args.width] * args.depth
     architecture = [len(PARAMETER_NAMES), *hidden, N_COMPONENTS]
@@ -194,7 +162,7 @@ def train(args):
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
     loss_fn = nn.MSELoss()
     train_x = x_scaled[train_idx]
-    test_x = x_scaled[test_idx]
+    validation_x = x_scaled[validation_idx]
     history = []
     for epoch in range(1, args.epochs + 1):
         model.train()
@@ -207,39 +175,44 @@ def train(args):
         model.eval()
         with torch.inference_mode():
             train_loss = loss_fn(model(train_x), train_targets).item()
-            test_coefficients = model(test_x)
-            test_loss = loss_fn(test_coefficients, test_targets).item()
-        decoded_test = decode_responses(test_coefficients.numpy(), pca_mean, components)
-        test_scores = response_scores(test_response, decoded_test, test_denominator)
+            validation_coefficients = model(validation_x)
+            validation_loss = loss_fn(validation_coefficients, validation_targets).item()
+        decoded_validation = decode_responses(validation_coefficients.numpy(), pca_mean, components)
+        validation_scores = response_scores(validation_response, decoded_validation)
         history.append({
             "epoch": epoch,
             "train_mse": train_loss,
-            "test_mse": test_loss,
-            **test_scores,
+            "validation_mse": validation_loss,
+            **validation_scores,
         })
-        r2 = test_scores["r2"]
+        r2 = validation_scores["r2"]
         r2_text = "N/A" if r2 is None else f"{r2:.6f}"
         print(
-            f"Epoch {epoch}/{args.epochs} | train MSE {train_loss:.6f} | test MSE {test_loss:.6f}"
-            f" | test magnitude MAE {test_scores['magnitude_mae']:.6f} | test R² {r2_text}",
+            f"Epoch {epoch}/{args.epochs} | train MSE {train_loss:.6f} | validation MSE {validation_loss:.6f}"
+            f" | validation magnitude MAE {validation_scores['magnitude_mae']:.6f} | validation R² {r2_text}",
             flush=True,
         )
 
     checkpoint = {
         "state_dict": model.state_dict(),
+        "train_indices": torch.from_numpy(train_idx),
+        "validation_indices": torch.from_numpy(validation_idx),
         "test_indices": torch.from_numpy(test_idx),
         "parameter_names": PARAMETER_NAMES,
-        "x_mean": torch.from_numpy(x_mean),
-        "x_std": torch.from_numpy(x_std),
-        "pca_mean": torch.from_numpy(pca_mean),
-        "components": torch.from_numpy(components),
+        **{key: torch.from_numpy(value) for key, value in preprocessing.items()},
         "frequency_hz": torch.from_numpy(frequency),
     }
     results = {
         "final_epoch": args.epochs,
-        **test_metrics(model, checkpoint, x[test_idx], y[test_idx]),
-        "single_variant_latency": single_variant_latency(model, checkpoint, x[test_idx[:1]], 100),
+        "training_seconds": perf_counter() - start,
+        "validation": validation_scores,
+        "single_variant_latency": single_variant_latency(model, checkpoint, x[validation_idx[:1]], 100),
     }
+    if score_test:
+        test_response = y[test_idx]
+        predicted_response, _ = predict_responses(model, x[test_idx], checkpoint)
+        results.update(model_scores(checkpoint, test_response, predicted_response))
+        results["test_variants"] = len(test_idx)
     checkpoint["metrics"] = results
     checkpoint["history"] = history
     with TemporaryDirectory(dir=args.output_dir, prefix=".saving-") as temporary_directory:
@@ -249,21 +222,19 @@ def train(args):
             writer.writeheader()
             writer.writerows(history)
         save_training_plot(history, architecture, stage / f"training_{stamp}.png")
-        plotted = test_idx[:10]
-        responses, _ = predict_responses(model, x[plotted], checkpoint)
-        for number, (sample, prediction) in enumerate(zip(plotted, responses), start=1):
-            path = stage / f"sparams_{number:02d}_sample_{sample}_{stamp}.png"
-            save_response_plot(frequency, y[sample], prediction, sample, path)
+        plotted = {}
+        if score_test:
+            plotted = plot_error_extremes(frequency, test_response, predicted_response, test_idx, stage, f"_{stamp}")
         split_path = stage / f"splits_{stamp}.npz"
-        np.savez(split_path, train=train_idx, test=test_idx)
+        np.savez(split_path, train=train_idx, validation=validation_idx, test=test_idx)
         summary = {
             "architecture": architecture,
             "mlp_parameters": sum(parameter.numel() for parameter in model.parameters()),
             "started_at": started.isoformat(), "epochs": args.epochs, "batch_size": args.batch_size,
             "seed": SEED, "learning_rate": optimizer.param_groups[0]["lr"],
             "cache": str(args.cache.resolve()), "splits": split_path.name,
-            "split_sizes": {"train": len(train_idx), "test": len(test_idx)},
-            "plotted_samples": plotted.tolist(), **results,
+            "split_sizes": {"train": len(train_idx), "validation": len(validation_idx), "test": len(test_idx)},
+            "plotted_samples": plotted, **results,
         }
         (stage / f"metrics_{stamp}.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
         torch.save(checkpoint, stage / f"model_{stamp}.pt")
@@ -280,13 +251,19 @@ def grid(args):
         for width in (32, 64, 128):
             print(f"Training {depth} × {width}", flush=True)
             run_args = argparse.Namespace(**vars(args), depth=depth, width=width)
-            directory, summary = train(run_args)
+            directory, summary = train(run_args, score_test=False)
             rows.append({
                 "depth": depth, "width": width, "parameters": summary["mlp_parameters"],
-                **summary["mlp_and_pca"], "median_ms": summary["single_variant_latency"]["median_ms"],
+                **{f"validation_{key}": value for key, value in summary["validation"].items()},
                 "run": directory.name,
             })
-    rows.sort(key=lambda row: row["magnitude_mae"])
+    rows.sort(key=lambda row: (
+        row["validation_r2"] is None, -(row["validation_r2"] or 0), row["validation_magnitude_mae"],
+    ))
+    best = rows[0]
+    print(f"Selected {best['depth']} × {best['width']} on validation. Training it for final test evaluation.", flush=True)
+    directory, _ = train(argparse.Namespace(**vars(args), depth=best["depth"], width=best["width"]))
+    best["final_test_run"] = directory.name
     path = args.output_dir / f"grid_{stamp}.csv"
     with path.open("w", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(stream, fieldnames=rows[0].keys())
@@ -311,10 +288,8 @@ def load_model(path):
 
 def evaluate(args):
     model, checkpoint = load_model(args.model)
-    x = np.load(args.cache / "X.npy", mmap_mode="r")
-    y = np.load(args.cache / "Y.npy", mmap_mode="r")
-    frequency = np.load(args.cache / "frequency_hz.npy")
-    if not np.array_equal(frequency, checkpoint["frequency_hz"].numpy()):
+    x, y, frequency = load_cache(args.cache)
+    if not np.allclose(frequency, checkpoint["frequency_hz"].numpy(), rtol=0, atol=1):
         raise ValueError("Cache frequency grid differs from the checkpoint")
     if args.splits is not None:
         with np.load(args.splits, allow_pickle=False) as splits:
@@ -322,10 +297,19 @@ def evaluate(args):
     elif "test_indices" in checkpoint:
         test_idx = checkpoint["test_indices"].numpy()
     else:
-        test_idx = np.random.default_rng(SEED).permutation(6000)[5400:]
+        test_idx = np.random.default_rng(SEED).permutation(len(x))[-TEST_COUNT:]
+    if (
+        test_idx.ndim != 1 or not test_idx.size or test_idx.dtype.kind not in "iu"
+        or np.any(test_idx < 0) or np.any(test_idx >= len(x)) or np.unique(test_idx).size != test_idx.size
+    ):
+        raise ValueError("Expected unique, valid indices for the test set")
+    for key in ("train_indices", "validation_indices"):
+        if key in checkpoint and np.intersect1d(test_idx, checkpoint[key].numpy()).size:
+            raise ValueError("Test indices overlap the checkpoint's training or validation set")
+    prediction, _ = predict_responses(model, x[test_idx], checkpoint)
     results = {
         "test_variants": len(test_idx),
-        **test_metrics(model, checkpoint, x[test_idx], y[test_idx]),
+        **model_scores(checkpoint, y[test_idx], prediction),
         "single_variant_latency": single_variant_latency(model, checkpoint, x[test_idx[:1]], args.repeats),
     }
     print(json.dumps(results, indent=2))
@@ -338,9 +322,7 @@ def predict(args):
         x = read_geometry(args.input)
     else:
         x = np.array(args.geometry)
-    x = np.atleast_2d(np.asarray(x, dtype=np.float64))
-    if x.ndim != 2 or not len(x) or x.shape[1] != len(PARAMETER_NAMES) or not np.isfinite(x).all():
-        raise ValueError("Expected one or more rows of 17 finite geometry values")
+    x = np.atleast_2d(validate_geometry(x)).astype(np.float64, copy=False)
     model, checkpoint = load_model(args.model)
     s, coefficients = predict_sparams(model, x, checkpoint)
     np.savez_compressed(
@@ -364,7 +346,7 @@ def main():
     training.add_argument("--cache", type=Path, default=CACHE_DIR)
     training.add_argument(
         "--splits", type=Path,
-        help="Override the deterministic 5400/600 split",
+        help="Override the deterministic train/validation/test split",
     )
     training.add_argument("--output-dir", type=Path, default=OUTPUT)
     training.add_argument("--epochs", type=positive_int, default=200)
