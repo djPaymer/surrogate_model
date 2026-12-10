@@ -22,3 +22,7 @@ __pycache__/
 /.agents/
 /.codex/
 /.aws/
+
+# Local macOS build products
+/build/
+/dist/

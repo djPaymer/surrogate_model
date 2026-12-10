@@ -20,11 +20,25 @@ def real_features(response):
     return np.concatenate((flat.real, flat.imag), axis=1).astype(np.float32)
 
 
-def encode_responses(response, mean, components):
-    return (real_features(response) - mean) @ components.T
+def balanced_pca_scale(centered_features):
+    """Equalize the total centered variance of S11, S21 and S22."""
+    channels = centered_features.reshape(len(centered_features), -1, len(CHANNELS))
+    energies = np.einsum("nfc,nfc->c", channels, channels, dtype=np.float64)
+    if not np.isfinite(energies).all():
+        raise ValueError("Non-finite training response variance")
+    scale = np.divide(np.sqrt(energies.mean()), np.sqrt(energies),
+                      out=np.ones_like(energies), where=energies > 0)
+    return np.tile(scale.astype(centered_features.dtype), channels.shape[1])
 
 
-def fit_preprocessing(x, y, indices):
+def encode_responses(response, mean, components, scale=None):
+    features = real_features(response) - mean
+    if scale is not None:
+        features *= scale
+    return features @ components.T
+
+
+def fit_preprocessing(x, y, indices, weighted=False):
     import torch
 
     geometry = x[indices]
@@ -35,16 +49,25 @@ def fit_preprocessing(x, y, indices):
         raise ValueError("Non-finite training S-parameters")
     pca_mean = features.mean(axis=0, dtype=np.float64).astype(np.float32)
     features -= pca_mean
+    scale = balanced_pca_scale(features) if weighted else None
+    if weighted:
+        features *= scale
     print("Fitting PCA on the training split", flush=True)
     _, _, vectors = torch.pca_lowrank(
         torch.from_numpy(features), q=min(N_COMPONENTS + 12, *features.shape), center=False, niter=4,
     )
     components = vectors[:, :N_COMPONENTS].T.contiguous().numpy()
-    return dict(x_mean=x_mean, x_std=x_std, pca_mean=pca_mean, components=components), features @ components.T
+    prep = dict(x_mean=x_mean, x_std=x_std, pca_mean=pca_mean, components=components)
+    if weighted:
+        prep["pca_scale"] = scale
+    return prep, features @ components.T
 
 
-def decode_responses(coefficients, mean, components):
-    features = coefficients @ components + mean
+def decode_responses(coefficients, mean, components, scale=None):
+    features = coefficients @ components
+    if scale is not None:
+        features /= scale
+    features += mean
     half = features.shape[1] // 2
     response = features[:, :half] + 1j * features[:, half:]
     return response.reshape(len(coefficients), -1, len(CHANNELS))
@@ -72,6 +95,24 @@ def response_scores(truth, response):
         error = np.sum(np.abs(response - truth)**2)
         r2 = float(1 - error / denominator) if denominator else None
     return {"r2": r2, "magnitude_mae": mae}
+
+
+def score_responses(actual, predicted):
+    return {
+        "overall": response_scores(actual, predicted),
+        "by_channel": {
+            name: response_scores(actual[..., index], predicted[..., index])
+            for index, name in enumerate(CHANNELS)
+        },
+    }
+
+
+def pca_weighting_info(scale):
+    multipliers = [1.0] * len(CHANNELS) if scale is None else scale[:len(CHANNELS)].tolist()
+    return {
+        "mode": "unweighted" if scale is None else "equal_channel_variance",
+        "feature_multipliers": dict(zip(CHANNELS, multipliers)),
+    }
 
 
 def plot_error_extremes(frequency, truth, response, indices, directory, suffix=""):

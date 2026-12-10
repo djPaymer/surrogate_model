@@ -28,7 +28,7 @@ from utils.dataset import load_cache, load_split, validate_split_geometry
 from utils.prepare_data import CACHE_DIR
 from utils.responses import (
     CHANNELS, N_COMPONENTS, assemble_sparams, decode_responses, encode_responses, fit_preprocessing,
-    plot_error_extremes, response_scores,
+    plot_error_extremes, score_responses, pca_weighting_info,
 )
 from utils.s2p import EXPECTED_F_HZ, PARAMETER_NAMES, read_sample, validate_frequency_grid, validate_geometry
 
@@ -84,17 +84,19 @@ class KrigingModel:
     nugget: float
     mean: np.ndarray
     weights: np.ndarray
+    pca_scale: np.ndarray | None = None
 
     def __post_init__(self):
         self.sites = self.train_x / self.lengths
         self.site_norm = np.einsum("ij,ij->i", self.sites, self.sites)
 
     def save(self, path):
+        weighting = {} if self.pca_scale is None else {"pca_scale": self.pca_scale}
         np.savez_compressed(
             path, parameter_names=PARAMETER_NAMES, x_mean=self.x_mean, x_std=self.x_std,
             pca_mean=self.pca_mean, components=self.components, frequency_hz=self.frequency_hz,
             train_x=self.train_x, lengths=self.lengths, nugget=self.nugget,
-            mean=self.mean, weights=self.weights,
+            mean=self.mean, weights=self.weights, **weighting,
         )
 
     @classmethod
@@ -103,7 +105,8 @@ class KrigingModel:
             names = archive["parameter_names"].tolist()
             if names != PARAMETER_NAMES:
                 raise ValueError("Model uses a different parameter order")
-            return cls(**{name: archive[name] for name in cls.__dataclass_fields__})
+            parameters = {name: archive[name] for name in cls.__dataclass_fields__ if name != "pca_scale"}
+            return cls(**parameters, pca_scale=archive.get("pca_scale"))
 
     def predict(self, geometry):
         geometry = validate_geometry(geometry)
@@ -113,7 +116,9 @@ class KrigingModel:
         with np.errstate(over="raise", invalid="raise"):
             correlation = matern52(scaled / self.lengths, self.sites, self.site_norm)
         coefficients = self.mean + correlation @ self.weights
-        response = decode_responses(coefficients.astype(self.components.dtype), self.pca_mean, self.components)
+        response = decode_responses(
+            coefficients.astype(self.components.dtype), self.pca_mean, self.components, self.pca_scale,
+        )
         if not np.isfinite(response).all():
             raise FloatingPointError("Model returned non-finite S-parameters")
         s = assemble_sparams(response[..., 0], response[..., 1], response[..., 2])
@@ -177,7 +182,7 @@ def load_reference(x, y, reference_run, frequency, seed):
     if "validation_indices" not in checkpoint:
         # Legacy PCA included the rows now reserved for validation.
         torch.manual_seed(seed)
-        preprocessing, targets = fit_preprocessing(x, y, train_idx)
+        preprocessing, targets = fit_preprocessing(x, y, train_idx, weighted="pca_scale" in checkpoint)
         print("Recomputed legacy checkpoint preprocessing on the new training subset", flush=True)
         return train_idx, validation_idx, test_idx, preprocessing, targets, None
     if (
@@ -194,14 +199,28 @@ def load_reference(x, y, reference_run, frequency, seed):
         or np.any(preprocessing["x_std"] <= 0)
     ):
         raise ValueError("Invalid geometry scaling or PCA in the reference checkpoint")
+    if "pca_scale" in checkpoint:
+        scale = checkpoint["pca_scale"].numpy()
+        if scale.shape != preprocessing["pca_mean"].shape or not np.isfinite(scale).all() or np.any(scale <= 0):
+            raise ValueError("Invalid PCA weighting in the reference checkpoint")
+        preprocessing["pca_scale"] = scale
     return train_idx, validation_idx, test_idx, preprocessing, None, checkpoint.get("metrics")
+
+
+def load_training_inputs(cache, reference_run):
+    x, y, frequency = load_cache(cache)
+    train, validation, test, prep, _, _ = load_reference(x, y, reference_run, frequency, 20261209)
+    return x, y, frequency, train, test, prep, {"validation": validation, "plotted_samples": test[:10].tolist()}
 
 
 def project_targets(y, indices, preprocessing):
     targets = np.empty((len(indices), N_COMPONENTS), dtype=np.float64)
     for start in range(0, len(indices), 256):
         block = slice(start, start + 256)
-        targets[block] = encode_responses(y[indices[block]], preprocessing["pca_mean"], preprocessing["components"])
+        targets[block] = encode_responses(
+            y[indices[block]], preprocessing["pca_mean"], preprocessing["components"],
+            preprocessing.get("pca_scale"),
+        )
     if not np.isfinite(targets).all():
         raise ValueError("Non-finite PCA coefficients")
     return targets
@@ -209,16 +228,6 @@ def project_targets(y, indices, preprocessing):
 
 def selected_channels(s):
     return np.stack((s[..., 0, 0], s[..., 1, 0], s[..., 1, 1]), axis=-1)
-
-
-def score_responses(actual, predicted):
-    return {
-        "overall": response_scores(actual, predicted),
-        "by_channel": {
-            name: response_scores(actual[..., index], predicted[..., index])
-            for index, name in enumerate(CHANNELS)
-        },
-    }
 
 
 def measure_latency(model, geometry):
@@ -304,6 +313,7 @@ def train(args):
     summary = {
         "started_at": started.isoformat(), "cache": str(args.cache.resolve()),
         "reference_run": args.reference_run.name,
+        "pca_weighting": pca_weighting_info(preprocessing.get("pca_scale")),
         "split_sizes": {"train": len(train_idx), "validation": len(validation_idx), "test": len(test_idx)},
         "tuning": {
             "seed": args.seed, "train_size": fit_count, "validation_size": val_count,
