@@ -1,0 +1,24 @@
+# Local datasets and archives
+/data/*
+!/data/.gitkeep
+*.s2p
+*.rar
+*.zip
+
+# Experiment results and trained models
+output/
+*.npy
+*.npz
+*.pt
+
+# Local environments and editor files
+.venv/
+__pycache__/
+*.py[cod]
+.DS_Store
+.env
+.env.*
+!.env.example
+/.agents/
+/.codex/
+/.aws/
