@@ -25,7 +25,8 @@ MIN_LENGTH, MAX_LENGTH = 0.1, 100.0
 sys.path.insert(0, str(ROOT))
 from utils.prepare_data import CACHE_DIR
 from utils.responses import (
-    CHANNELS, N_COMPONENTS, assemble_sparams, decode_responses, encode_responses, response_scores, save_response_plot,
+    CHANNELS, N_COMPONENTS, assemble_sparams, decode_responses, encode_responses, pca_weighting_info,
+    save_response_plot, score_responses,
 )
 from utils.s2p import EXPECTED_F_HZ, PARAMETER_NAMES, read_sample
 
@@ -81,17 +82,19 @@ class KrigingModel:
     nugget: float
     mean: np.ndarray
     weights: np.ndarray
+    pca_scale: np.ndarray | None = None
 
     def __post_init__(self):
         self.sites = self.train_x / self.lengths
         self.site_norm = np.einsum("ij,ij->i", self.sites, self.sites)
 
     def save(self, path):
+        weighting = {} if self.pca_scale is None else {"pca_scale": self.pca_scale}
         np.savez_compressed(
             path, parameter_names=PARAMETER_NAMES, x_mean=self.x_mean, x_std=self.x_std,
             pca_mean=self.pca_mean, components=self.components, frequency_hz=self.frequency_hz,
             train_x=self.train_x, lengths=self.lengths, nugget=self.nugget,
-            mean=self.mean, weights=self.weights,
+            mean=self.mean, weights=self.weights, **weighting,
         )
 
     @classmethod
@@ -100,7 +103,8 @@ class KrigingModel:
             names = archive["parameter_names"].tolist()
             if names != PARAMETER_NAMES:
                 raise ValueError("Model uses a different parameter order")
-            return cls(**{name: archive[name] for name in cls.__dataclass_fields__})
+            parameters = {name: archive[name] for name in cls.__dataclass_fields__ if name != "pca_scale"}
+            return cls(**parameters, pca_scale=archive.get("pca_scale"))
 
     def predict(self, geometry):
         geometry = np.asarray(geometry)
@@ -116,7 +120,9 @@ class KrigingModel:
         with np.errstate(over="raise", invalid="raise"):
             correlation = matern52(scaled / self.lengths, self.sites, self.site_norm)
         coefficients = self.mean + correlation @ self.weights
-        response = decode_responses(coefficients.astype(self.components.dtype), self.pca_mean, self.components)
+        response = decode_responses(
+            coefficients.astype(self.components.dtype), self.pca_mean, self.components, self.pca_scale,
+        )
         if not np.isfinite(response).all():
             raise FloatingPointError("Model returned non-finite S-parameters")
         s = assemble_sparams(response[..., 0], response[..., 1], response[..., 2])
@@ -200,6 +206,11 @@ def load_training_inputs(cache, reference_run):
         or np.any(preprocessing["x_std"] <= 0)
     ):
         raise ValueError("Invalid geometry scaling or PCA in the reference checkpoint")
+    if "pca_scale" in checkpoint:
+        scale = checkpoint["pca_scale"].numpy()
+        if scale.shape != preprocessing["pca_mean"].shape or not np.isfinite(scale).all() or np.any(scale <= 0):
+            raise ValueError("Invalid PCA weighting in the reference checkpoint")
+        preprocessing["pca_scale"] = scale
     baseline = json.loads((reference_run / f"metrics_{run_id}.json").read_text(encoding="utf-8"))
     if not np.array_equal(baseline["plotted_samples"], test_idx[:10]):
         raise ValueError("Plot indices differ from the reference run")
@@ -211,7 +222,10 @@ def project_targets(y, indices, preprocessing):
     targets = np.empty((len(indices), N_COMPONENTS), dtype=np.float64)
     for start in range(0, len(indices), 256):
         block = slice(start, start + 256)
-        targets[block] = encode_responses(y[indices[block]], preprocessing["pca_mean"], preprocessing["components"])
+        targets[block] = encode_responses(
+            y[indices[block]], preprocessing["pca_mean"], preprocessing["components"],
+            preprocessing.get("pca_scale"),
+        )
     if not np.isfinite(targets).all():
         raise ValueError("Non-finite training PCA coefficients")
     return targets
@@ -219,22 +233,6 @@ def project_targets(y, indices, preprocessing):
 
 def selected_channels(s):
     return np.stack((s[..., 0, 0], s[..., 1, 0], s[..., 1, 1]), axis=-1)
-
-
-def score_responses(actual, predicted):
-    def score(truth, prediction):
-        denominator = 0.0
-        if len(truth) > 1:
-            denominator = np.sum(np.abs(truth - truth.mean(axis=0))**2, dtype=np.float64)
-        return response_scores(truth, prediction, denominator)
-
-    return {
-        "overall": score(actual, predicted),
-        "by_channel": {
-            name: score(actual[..., index], predicted[..., index])
-            for index, name in enumerate(CHANNELS)
-        },
-    }
 
 
 def measure_latency(model, geometry):
@@ -262,6 +260,8 @@ def train(args):
     run.mkdir(parents=True)
     print(f"Run directory: {run}", flush=True)
     x, y, frequency, train_idx, test_idx, preprocessing, baseline = load_training_inputs(args.cache, args.reference_run)
+    weighting = pca_weighting_info(preprocessing.get("pca_scale"))
+    print(f"PCA weighting: {weighting}", flush=True)
     fit_count, val_count = args.tuning_train, args.tuning_validation
     if fit_count + val_count > len(train_idx):
         raise ValueError("The tuning subsets must both fit inside the 5400 training indices")
@@ -318,6 +318,7 @@ def train(args):
         "started_at": started.isoformat(), "cache": str(args.cache.resolve()),
         "reference_run": args.reference_run.name, "split_sizes": {"train": len(train_idx), "test": len(test_idx)},
         "plotted_samples": baseline["plotted_samples"],
+        "pca_weighting": weighting,
         "tuning": {
             "seed": args.seed, "train_size": fit_count, "validation_size": val_count,
             "evaluations": len(history), "objective": "mean squared Euclidean error in PCA coordinates",

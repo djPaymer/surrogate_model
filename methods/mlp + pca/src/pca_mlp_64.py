@@ -23,8 +23,8 @@ sys.path.insert(0, str(ROOT))
 
 from utils.prepare_data import CACHE_DIR
 from utils.responses import (
-    N_COMPONENTS, assemble_sparams, decode_responses, encode_responses, real_features, response_scores,
-    save_response_plot,
+    N_COMPONENTS, assemble_sparams, balanced_pca_scale, decode_responses, encode_responses, pca_weighting_info,
+    real_features, response_scores, save_response_plot, score_responses,
 )
 from utils.s2p import EXPECTED_F_HZ, PARAMETER_NAMES, read_s2p_geometry
 
@@ -59,7 +59,11 @@ def predict_responses(model, x, checkpoint):
     scaled = (x - checkpoint["x_mean"].numpy()) / checkpoint["x_std"].numpy()
     with torch.inference_mode():
         coefficients = model(torch.from_numpy(scaled.astype(np.float32))).numpy()
-    response = decode_responses(coefficients, checkpoint["pca_mean"].numpy(), checkpoint["components"].numpy())
+    scale = checkpoint.get("pca_scale")
+    response = decode_responses(
+        coefficients, checkpoint["pca_mean"].numpy(), checkpoint["components"].numpy(),
+        None if scale is None else scale.numpy(),
+    )
     if not np.isfinite(response).all():
         raise FloatingPointError("Model returned non-finite S-parameters")
     return response, coefficients
@@ -74,13 +78,18 @@ def predict_sparams(model, x, checkpoint):
 def test_metrics(model, checkpoint, test_x, test_response):
     pca_mean = checkpoint["pca_mean"].numpy()
     components = checkpoint["components"].numpy()
-    test_coefficients = encode_responses(test_response, pca_mean, components)
-    pca_response = decode_responses(test_coefficients, pca_mean, components)
+    scale = checkpoint.get("pca_scale")
+    scale = None if scale is None else scale.numpy()
+    test_coefficients = encode_responses(test_response, pca_mean, components, scale)
+    pca_response = decode_responses(test_coefficients, pca_mean, components, scale)
     predicted_response, _ = predict_responses(model, test_x, checkpoint)
     denominator = np.sum(np.abs(test_response - test_response.mean(axis=0)) ** 2, dtype=np.float64)
+    scores = score_responses(test_response, predicted_response)
     return {
         "pca_only": response_scores(test_response, pca_response, denominator),
-        "mlp_and_pca": response_scores(test_response, predicted_response, denominator),
+        "mlp_and_pca": scores["overall"],
+        "mlp_by_channel": scores["by_channel"],
+        "pca_weighting": pca_weighting_info(scale),
     }
 
 
@@ -174,6 +183,11 @@ def train(args):
     train_features = real_features(y[train_idx])
     pca_mean = train_features.mean(axis=0, dtype=np.float64).astype(np.float32)
     train_features -= pca_mean
+    pca_scale = None
+    if args.weighted_pca:
+        pca_scale = balanced_pca_scale(train_features)
+        train_features *= pca_scale
+        print(f"PCA weighting: {pca_weighting_info(pca_scale)}", flush=True)
     print("Fitting PCA on the training split", flush=True)
     _, _, vectors = torch.pca_lowrank(
         torch.from_numpy(train_features),
@@ -185,7 +199,7 @@ def train(args):
     train_targets = torch.from_numpy(train_features @ components.T)
     del train_features
     test_response = y[test_idx]
-    test_targets = torch.from_numpy(encode_responses(test_response, pca_mean, components))
+    test_targets = torch.from_numpy(encode_responses(test_response, pca_mean, components, pca_scale))
     test_denominator = np.sum(np.abs(test_response - test_response.mean(axis=0)) ** 2, dtype=np.float64)
 
     hidden = [args.width] * args.depth
@@ -209,7 +223,7 @@ def train(args):
             train_loss = loss_fn(model(train_x), train_targets).item()
             test_coefficients = model(test_x)
             test_loss = loss_fn(test_coefficients, test_targets).item()
-        decoded_test = decode_responses(test_coefficients.numpy(), pca_mean, components)
+        decoded_test = decode_responses(test_coefficients.numpy(), pca_mean, components, pca_scale)
         test_scores = response_scores(test_response, decoded_test, test_denominator)
         history.append({
             "epoch": epoch,
@@ -235,6 +249,8 @@ def train(args):
         "components": torch.from_numpy(components),
         "frequency_hz": torch.from_numpy(frequency),
     }
+    if pca_scale is not None:
+        checkpoint["pca_scale"] = torch.from_numpy(pca_scale)
     results = {
         "final_epoch": args.epochs,
         **test_metrics(model, checkpoint, x[test_idx], y[test_idx]),
@@ -369,6 +385,7 @@ def main():
     training.add_argument("--output-dir", type=Path, default=OUTPUT)
     training.add_argument("--epochs", type=positive_int, default=200)
     training.add_argument("--batch-size", type=positive_int, default=256)
+    training.add_argument("--weighted-pca", action="store_true", help="Equalize the training variance of S11, S21 and S22")
     trainer = commands.add_parser("train", parents=[training], help="Train one architecture")
     trainer.add_argument("--depth", type=positive_int, default=1)
     trainer.add_argument("--width", type=positive_int, default=HIDDEN_WIDTH)

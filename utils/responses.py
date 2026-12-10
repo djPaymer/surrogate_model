@@ -20,12 +20,29 @@ def real_features(response):
     return np.concatenate((flat.real, flat.imag), axis=1).astype(np.float32)
 
 
-def encode_responses(response, mean, components):
-    return (real_features(response) - mean) @ components.T
+def balanced_pca_scale(centered_features):
+    """Equalize the total centered variance of S11, S21 and S22."""
+    channels = centered_features.reshape(len(centered_features), -1, len(CHANNELS))
+    energies = np.einsum("nfc,nfc->c", channels, channels, dtype=np.float64)
+    if not np.isfinite(energies).all():
+        raise ValueError("Non-finite training response variance")
+    scale = np.divide(np.sqrt(energies.mean()), np.sqrt(energies),
+                      out=np.ones_like(energies), where=energies > 0)
+    return np.tile(scale.astype(centered_features.dtype), channels.shape[1])
 
 
-def decode_responses(coefficients, mean, components):
-    features = coefficients @ components + mean
+def encode_responses(response, mean, components, scale=None):
+    features = real_features(response) - mean
+    if scale is not None:
+        features *= scale
+    return features @ components.T
+
+
+def decode_responses(coefficients, mean, components, scale=None):
+    features = coefficients @ components
+    if scale is not None:
+        features /= scale
+    features += mean
     half = features.shape[1] // 2
     response = features[:, :half] + 1j * features[:, half:]
     return response.reshape(len(coefficients), -1, len(CHANNELS))
@@ -40,6 +57,30 @@ def response_scores(truth, response, denominator):
         error = np.sum(np.abs(response - truth)**2, dtype=np.float64)
         r2 = float(1 - error / denominator)
     return {"r2": r2, "magnitude_mae": mae}
+
+
+def score_responses(actual, predicted):
+    def score(truth, prediction):
+        denominator = 0.0
+        if len(truth) > 1:
+            denominator = np.sum(np.abs(truth - truth.mean(axis=0))**2, dtype=np.float64)
+        return response_scores(truth, prediction, denominator)
+
+    return {
+        "overall": score(actual, predicted),
+        "by_channel": {
+            name: score(actual[..., index], predicted[..., index])
+            for index, name in enumerate(CHANNELS)
+        },
+    }
+
+
+def pca_weighting_info(scale):
+    multipliers = [1.0] * len(CHANNELS) if scale is None else scale[:len(CHANNELS)].tolist()
+    return {
+        "mode": "unweighted" if scale is None else "equal_channel_variance",
+        "feature_multipliers": dict(zip(CHANNELS, multipliers)),
+    }
 
 
 def save_response_plot(frequency, actual, predicted, sample, path):

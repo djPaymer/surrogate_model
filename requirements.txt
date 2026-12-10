@@ -2,3 +2,6 @@ numpy==2.5.5
 torch==2.15.0
 matplotlib==3.10.9
 tzdata==2026.6
+scikit-learn==1.10.0
+joblib==1.6.0
+PyQt6==6.12.1
