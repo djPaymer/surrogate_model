@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Частотные характеристики</title>
+<style>
+  :root { color-scheme: light; }
+  * { box-sizing: border-box; }
+  html, body, #wrap { height: 100%; width: 100%; margin: 0; }
+  body {
+    overflow: hidden; background: #ffffff;
+    font-family: "Avenir Next", "Segoe UI", sans-serif;
+  }
+  #wrap { position: relative; padding: 0 8px 5px 2px; }
+  #spectrum { height: 100%; width: 100%; }
+  #empty {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    background: #ffffff; text-align: center; color: #18333a;
+  }
+  #empty[hidden] { display: none; }
+  .empty-content { max-width: 360px; padding: 28px; transform: translateY(-8px); }
+  .empty-visual {
+    width: 220px; height: 88px; margin: 0 auto 20px; border-bottom: 1px solid #dfe8e8;
+    background: repeating-linear-gradient(to right, transparent 0, transparent 43px, #eef2f2 44px);
+  }
+  .empty-title { font-size: 17px; font-weight: 600; margin-bottom: 8px; }
+  .empty-copy { color: #6c8288; font-size: 12px; line-height: 1.6; }
+  .modebar { opacity: 0.35; transition: opacity 160ms ease-out; }
+  #spectrum:hover .modebar { opacity: 1; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="spectrum" aria-label="Графики модулей S11, S21 и S22"></div>
+  <div id="empty">
+    <div class="empty-content">
+      <svg class="empty-visual" viewBox="0 0 220 88" fill="none" aria-hidden="true">
+        <path d="M0 69H220M0 43H220M0 17H220" stroke="#edf2f2" stroke-width="1"/>
+        <path d="M0 22C24 22 30 25 48 30C66 35 72 70 94 70C116 70 121 34 143 29C166 24 180 22 220 22" stroke="#e77845" stroke-width="2.5" stroke-linecap="round"/>
+        <path d="M0 63C26 62 36 59 54 50C73 40 81 14 100 15C119 16 130 47 151 55C172 63 187 64 220 63" stroke="#27747a" stroke-width="2" stroke-linecap="round" stroke-dasharray="5 5"/>
+      </svg>
+      <div class="empty-title">Здесь появится отклик фильтра</div>
+      <div class="empty-copy">Проверьте геометрические размеры и нажмите<br>«Рассчитать характеристики»</div>
+    </div>
+  </div>
+</div>
+<script src="plotly.min.js"></script>
+<script>
+const chart = document.getElementById("spectrum");
+const empty = document.getElementById("empty");
+const channels = ["S11", "S21", "S22"];
+const rows = [[0.71, 1], [0.355, 0.645], [0, 0.29]];
+const series = [
+  {key: "actual", name: "Исходный .s2p", color: "#27747a", dash: "solid", width: 2},
+  {key: "predicted", name: "Суррогатный прогноз", color: "#e77845", dash: "dash", width: 2.5}
+];
+
+function renderSpectrum(data) {
+  if (!data.predicted || !data.predicted[0].length) {
+    Plotly.purge(chart);
+    chart.style.visibility = "hidden";
+    empty.hidden = false;
+    return Promise.resolve();
+  }
+  empty.hidden = true;
+  chart.style.visibility = "visible";
+  const traces = [];
+  const phase = data.kind === "phase";
+  const unit = phase ? "°" : "дБ";
+  const layout = {
+    autosize: true,
+    margin: {l: 66, r: 22, t: 42, b: 52},
+    paper_bgcolor: "#ffffff",
+    plot_bgcolor: "#ffffff",
+    font: {family: "Avenir Next, Segoe UI, sans-serif", color: "#405d63", size: 11},
+    showlegend: true,
+    legend: {
+      orientation: "h", x: 0, xanchor: "left", y: 1.12, yanchor: "bottom",
+      font: {size: 11, color: "#405d63"}, traceorder: "normal"
+    },
+    hovermode: "x unified",
+    dragmode: "zoom",
+    hoverlabel: {bgcolor: "#18333a", bordercolor: "#18333a", font: {color: "#ffffff", size: 12}},
+    separators: ", "
+  };
+  channels.forEach((channel, i) => {
+    const suffix = i ? String(i + 1) : "";
+    layout["xaxis" + suffix] = {
+      domain: [0, 1], anchor: "y" + suffix, range: data.range,
+      matches: i ? "x" : undefined, showticklabels: i === 2,
+      tickformat: ".3f", hoverformat: ".6f", gridcolor: "#e8eeee",
+      linecolor: "#dce6e6", linewidth: 1, zeroline: false, fixedrange: false,
+      title: i === 2 ? {text: "Частота, ГГц", font: {size: 12}, standoff: 12} : undefined
+    };
+    layout["yaxis" + suffix] = {
+      domain: rows[i], anchor: "x" + suffix,
+      title: {text: phase ? "Фаза " + channel + ", °" : "|" + channel + "|, дБ", font: {size: 12}, standoff: 8},
+      gridcolor: "#e8eeee", linecolor: "#dce6e6", linewidth: 1,
+      zeroline: phase, zerolinecolor: "#bdcdcd",
+      range: phase ? [-720, 720] : undefined,
+      autorange: !phase,
+      tickvals: phase ? [-720, -360, 0, 360, 720] : undefined,
+      nticks: phase ? 5 : 4, fixedrange: false
+    };
+    series.forEach(s => {
+      if (s.key === "actual" && !data.hasComparison) return;
+      traces.push({
+        x: data.frequency, y: data[s.key][i], type: "scatter", mode: "lines",
+        xaxis: "x" + suffix, yaxis: "y" + suffix, name: s.name, legendgroup: s.key,
+        showlegend: i === 0, line: {color: s.color, width: s.width, dash: s.dash},
+        hovertemplate: s.name + "<br>%{x:.6f} ГГц · %{y:" + (phase ? ".2f" : ".3f") + "} " + unit + "<extra></extra>",
+        connectgaps: false
+      });
+    });
+  });
+  return Plotly.react(chart, traces, layout, {
+    responsive: true, displaylogo: false, scrollZoom: true, doubleClick: "reset+autosize",
+    modeBarButtonsToRemove: ["select2d", "lasso2d", "autoScale2d"],
+    toImageButtonOptions: {filename: "altfilter_s_parameters", scale: 2}
+  });
+}
+</script>
+</body>
+</html>
